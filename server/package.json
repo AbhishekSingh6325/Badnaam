@@ -1,0 +1,17 @@
+{
+  "name": "table-qr-pos-server",
+  "version": "19.0.0",
+  "description": "Node.js + Express + Socket.IO backend for Badnaam Veg & Non-Veg Restaurant QR POS",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.1",
+    "express-rate-limit": "^7.4.1",
+    "helmet": "^8.0.0",
+    "socket.io": "^4.8.1",
+    "mongodb": "^6.12.0"
+  }
+}
