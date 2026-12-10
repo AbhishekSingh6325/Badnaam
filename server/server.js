@@ -9,6 +9,12 @@ const os = require("os");
 const path = require("path");
 const fs = require("fs");
 
+const { MongoClient } = require("mongodb");
+const MONGODB_URI = String(process.env.MONGODB_URI || "").trim();
+const MONGODB_DB = String(process.env.MONGODB_DB || "badnaam_pos").trim();
+let mongoCollection = null;
+let mongoSaveTimer = null;
+
 const app = express();
 const server = http.createServer(app);
 
@@ -293,9 +299,9 @@ function loadState() {
   return createDefaultState();
 }
 
-const state = loadState();
+let state = loadState();
 
-function saveState() {
+let saveState() {
   try {
     const tmpFile = DATA_FILE + ".tmp";
     fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), "utf-8");
@@ -1276,6 +1282,52 @@ app.use((err, req, res, next) => {
   console.error("Server error:", err.message);
   res.status(err.status || 500).json({ error: "Internal server error" });
 });
+
+async function flushStateToMongo() {
+  if (!mongoCollection) return;
+  try {
+    const snapshot = JSON.parse(JSON.stringify(state));
+    await mongoCollection.updateOne(
+      { _id: "main_state" },
+      { $set: { data: snapshot, updatedAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (err) {
+    console.error("MongoDB save error:", err.message);
+  }
+}
+
+const origSaveState = saveState;
+saveState = function () {
+  origSaveState();
+  if (mongoCollection) {
+    if (mongoSaveTimer) clearTimeout(mongoSaveTimer);
+    mongoSaveTimer = setTimeout(() => flushStateToMongo(), 250);
+  }
+};
+
+async function initMongoPersistence() {
+  if (!MONGODB_URI) {
+    console.log("Storage Mode: Local JSON file (store-data.json)");
+    return;
+  }
+  try {
+    const client = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
+    await client.connect();
+    mongoCollection = client.db(MONGODB_DB).collection("pos_store");
+    const doc = await mongoCollection.findOne({ _id: "main_state" });
+    if (doc && doc.data && doc.data.tables) {
+      Object.assign(state, doc.data);
+      origSaveState();
+      console.log("Storage Mode: MongoDB Atlas connected & existing state loaded!");
+    } else {
+      await flushStateToMongo();
+      console.log("Storage Mode: MongoDB Atlas connected & initial state seeded!");
+    }
+  } catch (err) {
+    console.error("MongoDB connection failed (falling back to local JSON):", err.message);
+  }
+}
 
 initMongoPersistence().then(() => {
   server.listen(PORT, "0.0.0.0", () => {
