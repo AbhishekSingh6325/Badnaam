@@ -301,7 +301,7 @@ function loadState() {
 
 let state = loadState();
 
-let saveState() {
+let saveState = function() {
   try {
     const tmpFile = DATA_FILE + ".tmp";
     fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), "utf-8");
