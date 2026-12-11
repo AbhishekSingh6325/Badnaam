@@ -16,6 +16,7 @@ let mongoCollection = null;
 let mongoSaveTimer = null;
 
 const app = express();
+app.set("trust proxy", 1);
 const server = http.createServer(app);
 
 app.disable("x-powered-by");
@@ -966,6 +967,56 @@ app.patch("/api/order/:tableNo/:orderId", requireStaffAuth, (req, res) => {
   res.json({ order, table });
 });
 
+// Reject or reduce quantity for a single item across active orders on a table
+app.post("/api/table/:tableNo/reject-item", requireStaffAuth, (req, res) => {
+  const tNo = Number(req.params.tableNo);
+  const table = state.tables[tNo];
+  if (!table) return res.status(404).json({ error: "Table not found" });
+
+  const targetName = cleanText(req.body?.name, 80);
+  const targetPortion = cleanText(req.body?.portion, 30) || "Single";
+  const targetPrice = Number(req.body?.price);
+  const rejectAll = Boolean(req.body?.rejectAll);
+  const rawQty = Number(req.body?.rejectQty);
+  const qtyToRemove = rejectAll ? 999999 : Math.max(1, Math.round(Number.isFinite(rawQty) ? rawQty : 1));
+
+  if (!targetName || !Number.isFinite(targetPrice)) {
+    return res.status(400).json({ error: "Valid item name and rate required" });
+  }
+
+  let remaining = qtyToRemove;
+  // Remove from newest active orders first so recent additions get cancelled first
+  for (let idx = table.orders.length - 1; idx >= 0 && remaining > 0; idx--) {
+    const ord = table.orders[idx];
+    if (ord.status === "rejected") continue;
+
+    for (let j = ord.items.length - 1; j >= 0 && remaining > 0; j--) {
+      const it = ord.items[j];
+      const itPortion = it.portion || "Single";
+      if (it.name === targetName && itPortion === targetPortion && Number(it.price) === targetPrice) {
+        const take = Math.min(Number(it.qty || 1), remaining);
+        it.qty = Number(it.qty || 1) - take;
+        remaining -= take;
+        if (it.qty <= 0) {
+          ord.items.splice(j, 1);
+        }
+      }
+    }
+
+    if (ord.items.length === 0) {
+      ord.amount = 0;
+      ord.status = "rejected";
+    } else {
+      ord.amount = ord.items.reduce((sum, x) => sum + Number(x.price || 0) * Number(x.qty || 1), 0);
+    }
+  }
+
+  recalculateTable(table);
+  saveState();
+  io.emit("tableUpdated", table);
+  res.json({ success: true, table });
+});
+
 app.post("/api/table/:tableNo/settle", requireOwnerAuth, (req, res) => {
   const tNo = Number(req.params.tableNo);
   const table = state.tables[tNo];
@@ -980,21 +1031,77 @@ app.post("/api/table/:tableNo/settle", requireOwnerAuth, (req, res) => {
   }
 
   const validOrders = table.orders.filter((o) => o.status !== "rejected");
-  const itemsSummary = validOrders
-    .flatMap((o) => o.items.map((i) => `${i.name} x${i.qty}`))
+
+  // Support custom edited items, rate changes, and discount from Final Bill Modal
+  const customItemsInput = Array.isArray(req.body?.items) ? req.body.items : null;
+  let billItems = [];
+
+  if (customItemsInput && customItemsInput.length > 0) {
+    billItems = customItemsInput
+      .map((it) => {
+        const name = cleanText(it?.name, 80);
+        const portion = cleanText(it?.portion, 30) || "Single";
+        const rate = Math.max(0, Math.round(Number(it?.rate ?? it?.price ?? 0)));
+        const qty = Math.max(0, Math.round(Number(it?.qty ?? 0)));
+        return { name, portion, rate, qty, amount: rate * qty };
+      })
+      .filter((it) => it.name && it.qty > 0);
+  } else {
+    const grouped = new Map();
+    for (const o of validOrders) {
+      for (const it of o.items) {
+        const portion = it.portion || "Single";
+        const rate = Math.round(Number(it.price || 0));
+        const key = `${it.name}__${portion}__${rate}`;
+        const prev = grouped.get(key);
+        if (prev) {
+          prev.qty += Number(it.qty || 1);
+          prev.amount = prev.rate * prev.qty;
+        } else {
+          const q = Number(it.qty || 1);
+          grouped.set(key, { name: it.name, portion, rate, qty: q, amount: rate * q });
+        }
+      }
+    }
+    billItems = Array.from(grouped.values());
+  }
+
+  const subtotal = billItems.reduce((sum, it) => sum + it.amount, 0);
+  const discountType = req.body?.discountType === "percent" ? "percent" : "flat";
+  const rawDiscountVal = Math.max(0, Number(req.body?.discountValue || 0));
+  const discountAmount =
+    discountType === "percent"
+      ? Math.min(subtotal, Math.round((subtotal * Math.min(100, rawDiscountVal)) / 100))
+      : Math.min(subtotal, Math.round(rawDiscountVal));
+  const finalTotal = Math.max(0, subtotal - discountAmount);
+  const paymentMode = cleanText(req.body?.paymentMode, 20) || "Cash";
+
+  const itemsSummaryBase = billItems
+    .map((i) => {
+      const showPortion = i.portion && i.portion !== "Single" && i.portion !== "Regular";
+      return `${i.name}${showPortion ? ` (${i.portion})` : ""} x${i.qty}`;
+    })
     .join(", ");
+  const itemsSummary =
+    discountAmount > 0 ? `${itemsSummaryBase} [Disc: -₹${discountAmount}]` : itemsSummaryBase;
 
   const finalBill = {
     billId: "BILL-" + crypto.randomBytes(3).toString("hex").toUpperCase(),
     tableNo: tNo,
-    total: table.total,
+    items: billItems,
+    subtotal,
+    discountType,
+    discountValue: rawDiscountVal,
+    discountAmount,
+    paymentMode,
+    total: finalTotal,
     ordersCount: validOrders.length,
-    itemsSummary: itemsSummary.slice(0, 200),
+    itemsSummary: itemsSummary.slice(0, 240),
     settledDate: getTodayDateStr(),
     settledAt: new Date().toISOString()
   };
 
-  if (table.total > 0) {
+  if (finalTotal > 0) {
     state.history.unshift(finalBill);
     if (state.history.length > 1000) state.history.pop();
   }
