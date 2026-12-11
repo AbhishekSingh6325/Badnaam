@@ -22,6 +22,7 @@ export default function OwnerDashboard() {
   const [waiterSessions, setWaiterSessions] = useState<WaiterSession[]>([]);
 
   const [newCat, setNewCat] = useState("");
+  const [menuSearch, setMenuSearch] = useState("");
 
   const [dishName, setDishName] = useState("");
   const [dishCat, setDishCat] = useState("Main Course");
@@ -188,6 +189,14 @@ export default function OwnerDashboard() {
     () => [...new Set([...categories, ...menuList.map((m) => m.category).filter(Boolean)])],
     [categories, menuList]
   );
+
+  const filteredOwnerMenu = useMemo(() => {
+    const q = menuSearch.trim().toLowerCase();
+    if (!q) return menuList;
+    return menuList.filter(
+      (m) => m.name.toLowerCase().includes(q) || String(m.category || "").toLowerCase().includes(q)
+    );
+  }, [menuList, menuSearch]);
 
   async function toggleGeo() {
     const res = await fetch("/api/geo", {
@@ -1083,8 +1092,27 @@ export default function OwnerDashboard() {
               </div>
             )}
 
-            <div>
-              {menuList.map((m) => {
+            <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid #e2e8f0" }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 10 }}>
+                <input
+                  className="inp"
+                  style={{ flex: 1, width: "100%" }}
+                  placeholder="Search menu dish or category..."
+                  value={menuSearch}
+                  onChange={(e) => setMenuSearch(e.target.value)}
+                />
+                {menuSearch && (
+                  <button type="button" className="act b-rej" onClick={() => setMenuSearch("")}>
+                    Clear
+                  </button>
+                )}
+              </div>
+              {filteredOwnerMenu.length === 0 ? (
+                <div style={{ color: "#64748b", fontSize: 13.5, padding: "8px 0" }}>
+                  No matching dish found for "{menuSearch}".
+                </div>
+              ) : (
+                filteredOwnerMenu.map((m) => {
                 const resolvedType = resolveItemFoodType(m);
                 const parts: string[] = [];
                 if (m.hasHalf && m.halfPrice) parts.push(`Half ₹${m.halfPrice}`);
@@ -1109,7 +1137,7 @@ export default function OwnerDashboard() {
                     </div>
                   </div>
                 );
-              })}
+              }))}
             </div>
           </div>
         </div>

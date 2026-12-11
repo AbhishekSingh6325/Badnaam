@@ -52,6 +52,7 @@ export default function WaiterOrderPage({ ownerMode = false }: WaiterOrderPagePr
   const [search, setSearch] = useState("");
   const [cart, setCart] = useState<Record<string, number>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [cartExpanded, setCartExpanded] = useState(false);
 
   // Manual bill adjustment state
   const [adjLabel, setAdjLabel] = useState("");
@@ -245,6 +246,15 @@ export default function WaiterOrderPage({ ownerMode = false }: WaiterOrderPagePr
     let count = 0;
     let total = 0;
     const payload: { id: number; portion: PortionKey; qty: number }[] = [];
+    const detailed: {
+      key: string;
+      dishId: number;
+      name: string;
+      portion: PortionKey;
+      unitPrice: number;
+      qty: number;
+      lineTotal: number;
+    }[] = [];
 
     for (const [key, qty] of Object.entries(cart)) {
       const [idStr, portionRaw] = key.split("__");
@@ -256,11 +266,21 @@ export default function WaiterOrderPage({ ownerMode = false }: WaiterOrderPagePr
       if (portion === "half" && item.hasHalf && item.halfPrice) unitPrice = item.halfPrice;
       else if (portion === "medium" && item.hasMedium && item.mediumPrice) unitPrice = item.mediumPrice;
 
+      const lineTotal = unitPrice * qty;
       count += qty;
-      total += unitPrice * qty;
+      total += lineTotal;
       payload.push({ id: item.id, portion, qty });
+      detailed.push({
+        key,
+        dishId: item.id,
+        name: item.name,
+        portion,
+        unitPrice,
+        qty,
+        lineTotal
+      });
     }
-    return { count, total, payload };
+    return { count, total, payload, detailed };
   }, [cart, menu]);
 
   async function bookTableOrder() {
@@ -627,20 +647,79 @@ export default function WaiterOrderPage({ ownerMode = false }: WaiterOrderPagePr
         </div>
       </main>
 
-      <Footer withCartOffset />
+      <div className="bottom-fixed-dock">
+        <div className="cart-bar-dock">
+          {cartStats.detailed.length > 0 && (
+            <div className={`cart-items-list ${cartExpanded ? "expanded" : ""}`}>
+              <div className="cart-items-hdr" onClick={() => setCartExpanded((prev) => !prev)}>
+                <span>Table #{selectedTable} Items ({cartStats.count}) — Tap to {cartExpanded ? "Collapse" : "View / Edit"}</span>
+                <button
+                  type="button"
+                  className="cart-clear-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCart({});
+                    setCartExpanded(false);
+                  }}
+                >
+                  Clear All
+                </button>
+              </div>
+              <div className="cart-items-scroll">
+                {cartStats.detailed.map((ci) => {
+                  const portionLabel =
+                    ci.portion === "half" ? " (Half)" : ci.portion === "medium" ? " (Med)" : ci.portion === "full" ? " (Full)" : "";
+                  return (
+                    <div key={ci.key} className="cart-line-row">
+                      <div className="cart-line-info">
+                        <span className="cart-line-name">
+                          {ci.name}
+                          {portionLabel}
+                        </span>
+                        <span className="cart-line-price">
+                          ₹{ci.unitPrice} × {ci.qty} = <strong>₹{ci.lineTotal}</strong>
+                        </span>
+                      </div>
+                      <div className="cart-line-ctrls">
+                        <button type="button" className="c-qty-btn" onClick={() => changeQty(ci.dishId, ci.portion, -1)}>
+                          −
+                        </button>
+                        <span className="c-qty-val">{ci.qty}</span>
+                        <button type="button" className="c-qty-btn" onClick={() => changeQty(ci.dishId, ci.portion, 1)}>
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          className="c-del-btn"
+                          title="Remove item"
+                          onClick={() => changeQty(ci.dishId, ci.portion, -ci.qty)}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
-      <div className="cart-bar">
-        <div style={{ fontSize: 14.5, fontWeight: 700 }}>
-          Table #{selectedTable} • {cartStats.count} items • ₹{cartStats.total}
+          <div className="cart-action-row">
+            <div style={{ fontSize: 13.5, fontWeight: 700 }}>
+              Table #{selectedTable} • {cartStats.count} items • <span style={{ color: "#fbbf24" }}>₹{cartStats.total}</span>
+            </div>
+            <button
+              className="btn btn-green"
+              style={{ padding: "10px 16px", fontSize: 13.5 }}
+              disabled={cartStats.count === 0 || submitting}
+              onClick={bookTableOrder}
+            >
+              {submitting ? "Booking..." : `Book Table #${selectedTable} & Send Order`}
+            </button>
+          </div>
         </div>
-        <button
-          className="btn btn-green"
-          style={{ padding: "12px 18px", fontSize: 14.5 }}
-          disabled={cartStats.count === 0 || submitting}
-          onClick={bookTableOrder}
-        >
-          {submitting ? "Booking..." : `Book Table #${selectedTable} & Send Order`}
-        </button>
+
+        <Footer permanentBottom />
       </div>
     </div>
   );
