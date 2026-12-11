@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import BrandHeader, { FoodTypeMark } from "../components/BrandHeader";
 import Footer from "../components/Footer";
 import { socket } from "../socket";
-import { FoodType, GeoSettings, MenuItem, OrderLineItem, OrderStatus, TableState, WaiterSession } from "../types";
+import { FinalBillLine, FoodType, GeoSettings, MenuItem, OrderLineItem, OrderStatus, SettledBill, TableState, WaiterSession } from "../types";
 import { resolveItemFoodType } from "./MenuPage";
 
 const OWNER_TOKEN_KEY = "qr_pos_owner_token";
@@ -41,6 +41,15 @@ export default function OwnerDashboard() {
   const [editHasMedium, setEditHasMedium] = useState(false);
   const [editMediumPrice, setEditMediumPrice] = useState("");
   const [editFullPrice, setEditFullPrice] = useState("");
+
+  // Final Bill Modal & Receipt states
+  const [billingTable, setBillingTable] = useState<TableState | null>(null);
+  const [billDraftItems, setBillDraftItems] = useState<FinalBillLine[]>([]);
+  const [discountType, setDiscountType] = useState<"flat" | "percent">("flat");
+  const [discountValue, setDiscountValue] = useState<string>("");
+  const [paymentMode, setPaymentMode] = useState<string>("Cash");
+  const [settlingBusy, setSettlingBusy] = useState<boolean>(false);
+  const [receiptBill, setReceiptBill] = useState<SettledBill | null>(null);
 
   const authHeaders = useCallback(
     (extra: Record<string, string> = {}) => ({ ...extra, "x-owner-token": ownerToken }),
@@ -337,18 +346,125 @@ export default function OwnerDashboard() {
     window.location.href = `/?view=owner-order&table=${tableNo}`;
   }
 
-  async function settleTable(tableNo: number) {
-    if (!confirm(`Settle bill & free Table #${tableNo}?`)) return;
-    const res = await fetch(`/api/table/${tableNo}/settle`, {
+  function consolidateTableItems(t: TableState): FinalBillLine[] {
+    const map = new Map<string, FinalBillLine>();
+    for (const o of t.orders) {
+      if (o.status === "rejected") continue;
+      for (const it of o.items) {
+        const portion = it.portion || "Single";
+        const rate = Math.round(Number(it.price || 0));
+        const qty = Number(it.qty || 1);
+        const key = `${it.name}__${portion}__${rate}`;
+        const prev = map.get(key);
+        if (prev) {
+          prev.qty += qty;
+          prev.amount = prev.rate * prev.qty;
+        } else {
+          map.set(key, {
+            name: it.name,
+            portion,
+            rate,
+            qty,
+            amount: rate * qty
+          });
+        }
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  async function rejectSingleItem(tableNo: number, item: FinalBillLine, rejectAll = false) {
+    const label = formatItemTitle(item);
+    const msg = rejectAll
+      ? `Table #${tableNo} se "${label}" (x${item.qty}) poora reject karein?`
+      : `Table #${tableNo} se "${label}" ki 1 qty kam/reject karein?`;
+    if (!confirm(msg)) return;
+
+    const res = await fetch(`/api/table/${tableNo}/reject-item`, {
       method: "POST",
-      headers: authHeaders()
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        name: item.name,
+        portion: item.portion,
+        price: item.rate,
+        rejectQty: 1,
+        rejectAll
+      })
     });
     if (res.status === 401) lockOwner();
   }
 
-  function formatLine(i: OrderLineItem): string {
+  function openBillModal(t: TableState) {
+    const items = consolidateTableItems(t);
+    setBillingTable(t);
+    setBillDraftItems(items);
+    setDiscountType("flat");
+    setDiscountValue("");
+    setPaymentMode("Cash");
+  }
+
+  function updateDraftRate(idx: number, rawVal: string) {
+    const num = Math.max(0, Math.round(Number(rawVal || 0)));
+    setBillDraftItems((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, rate: num, amount: num * row.qty } : row))
+    );
+  }
+
+  function updateDraftQty(idx: number, rawVal: string) {
+    const num = Math.max(0, Math.round(Number(rawVal || 0)));
+    setBillDraftItems((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, qty: num, amount: row.rate * num } : row))
+    );
+  }
+
+  const draftSubtotal = useMemo(
+    () => billDraftItems.reduce((sum, it) => sum + Number(it.rate || 0) * Number(it.qty || 0), 0),
+    [billDraftItems]
+  );
+
+  const draftDiscountAmount = useMemo(() => {
+    const val = Math.max(0, Number(discountValue || 0));
+    if (discountType === "percent") {
+      return Math.min(draftSubtotal, Math.round((draftSubtotal * Math.min(100, val)) / 100));
+    }
+    return Math.min(draftSubtotal, Math.round(val));
+  }, [discountType, discountValue, draftSubtotal]);
+
+  const draftGrandTotal = Math.max(0, draftSubtotal - draftDiscountAmount);
+
+  async function confirmSettleBill() {
+    if (!billingTable || settlingBusy) return;
+    setSettlingBusy(true);
+    try {
+      const res = await fetch(`/api/table/${billingTable.tableNo}/settle`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          items: billDraftItems.filter((i) => i.qty > 0),
+          discountType,
+          discountValue: Number(discountValue || 0),
+          paymentMode
+        })
+      });
+      if (res.status === 401) {
+        lockOwner();
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        setBillingTable(null);
+        if (data.bill && data.bill.total > 0) {
+          setReceiptBill(data.bill);
+        }
+      }
+    } finally {
+      setSettlingBusy(false);
+    }
+  }
+
+  function formatItemTitle(i: { name: string; portion?: string }): string {
     const showPortion = i.portion && i.portion !== "Single" && i.portion !== "Regular";
-    return `${i.name}${showPortion ? ` (${i.portion})` : ""} x${i.qty}`;
+    return `${i.name}${showPortion ? ` (${i.portion})` : ""}`;
   }
 
   return (
@@ -363,6 +479,218 @@ export default function OwnerDashboard() {
               <button className="btn" style={{ width: "100%", padding: 12, fontSize: 15 }} type="submit">Unlock Dashboard</button>
             </form>
             <div className="pin-err">{loginError}</div>
+          </div>
+        </div>
+      )}
+
+      {billingTable && (
+        <div className="overlay" style={{ background: "rgba(15, 23, 42, 0.85)" }}>
+          <div className="bill-modal-box">
+            <div className="receipt-header">
+              <div style={{ fontSize: 18, fontWeight: 900, letterSpacing: 0.6 }}>BADNAAM</div>
+              <div style={{ fontSize: 11, fontWeight: 700, color: "#d97706", textTransform: "uppercase" }}>
+                Veg &amp; Non-Veg Restaurant • Final Bill Preview
+              </div>
+              <div style={{ fontSize: 12.5, color: "#475569", marginTop: 4 }}>
+                Table #{billingTable.tableNo} • {new Date().toLocaleDateString("en-IN")} {new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
+              </div>
+            </div>
+
+            {billDraftItems.length > 0 ? (
+              <div style={{ maxHeight: 270, overflowY: "auto", marginTop: 10 }}>
+                <table className="receipt-edit-table">
+                  <thead>
+                    <tr>
+                      <th style={{ textAlign: "left" }}>Item</th>
+                      <th style={{ textAlign: "right", width: 78 }}>Rate (₹)</th>
+                      <th style={{ textAlign: "center", width: 58 }}>Qty</th>
+                      <th style={{ textAlign: "right", width: 72 }}>Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {billDraftItems.map((it, idx) => (
+                      <tr key={`${it.name}-${it.portion}-${idx}`}>
+                        <td style={{ textAlign: "left", fontWeight: 700, fontSize: 13 }}>{formatItemTitle(it)}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <input
+                            type="number"
+                            min={0}
+                            className="bill-num-inp"
+                            value={it.rate}
+                            onChange={(e) => updateDraftRate(idx, e.target.value)}
+                          />
+                        </td>
+                        <td style={{ textAlign: "center" }}>
+                          <input
+                            type="number"
+                            min={0}
+                            className="bill-num-inp"
+                            style={{ width: 48, textAlign: "center" }}
+                            value={it.qty}
+                            onChange={(e) => updateDraftQty(idx, e.target.value)}
+                          />
+                        </td>
+                        <td style={{ textAlign: "right", fontWeight: 800, color: "#0f172a" }}>
+                          ₹{it.rate * it.qty}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={{ padding: "14px 0", color: "#64748b", fontSize: 13 }}>
+                No billable items on this table (₹0). Confirm to free Table #{billingTable.tableNo}.
+              </div>
+            )}
+
+            <div className="bill-summary-box">
+              <div className="bill-sum-row">
+                <span>Subtotal</span>
+                <strong>₹{draftSubtotal}</strong>
+              </div>
+
+              <div className="bill-sum-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 700 }}>Discount</span>
+                <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                  <select
+                    className="bill-num-inp"
+                    style={{ width: 64, padding: "5px 4px" }}
+                    value={discountType}
+                    onChange={(e) => setDiscountType(e.target.value as "flat" | "percent")}
+                  >
+                    <option value="flat">₹ Flat</option>
+                    <option value="percent">% Off</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={0}
+                    placeholder="0"
+                    className="bill-num-inp"
+                    style={{ width: 76 }}
+                    value={discountValue}
+                    onChange={(e) => setDiscountValue(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {draftDiscountAmount > 0 && (
+                <div className="bill-sum-row" style={{ color: "#16a34a" }}>
+                  <span>Discount Applied</span>
+                  <strong>- ₹{draftDiscountAmount}</strong>
+                </div>
+              )}
+
+              <div className="bill-sum-row" style={{ marginTop: 4 }}>
+                <span style={{ fontWeight: 700 }}>Payment Mode</span>
+                <select
+                  className="bill-num-inp"
+                  style={{ width: 110, padding: "5px 6px" }}
+                  value={paymentMode}
+                  onChange={(e) => setPaymentMode(e.target.value)}
+                >
+                  <option value="Cash">Cash</option>
+                  <option value="UPI">UPI / QR</option>
+                  <option value="Card">Card</option>
+                </select>
+              </div>
+
+              <div className="bill-grand-row">
+                <span>Grand Total</span>
+                <span>₹{draftGrandTotal}</span>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn btn-dark"
+                style={{ flex: 1 }}
+                onClick={() => setBillingTable(null)}
+                disabled={settlingBusy}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-green"
+                style={{ flex: 2, fontSize: 14 }}
+                onClick={confirmSettleBill}
+                disabled={settlingBusy}
+              >
+                {settlingBusy ? "Settling..." : `Confirm & Free Table #${billingTable.tableNo}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {receiptBill && (
+        <div className="overlay" style={{ background: "rgba(15, 23, 42, 0.85)" }}>
+          <div className="bill-modal-box printable-receipt">
+            <div className="receipt-header">
+              <div style={{ fontSize: 20, fontWeight: 900, letterSpacing: 0.8 }}>BADNAAM</div>
+              <div style={{ fontSize: 11, fontWeight: 700, color: "#b45309", textTransform: "uppercase" }}>
+                Veg &amp; Non-Veg Restaurant
+              </div>
+              <div style={{ fontSize: 12, color: "#475569", marginTop: 4 }}>
+                Bill No: <strong>{receiptBill.billId}</strong> • Table #{receiptBill.tableNo}
+              </div>
+              <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                {new Date(receiptBill.settledAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })} • Paid via {receiptBill.paymentMode || "Cash"}
+              </div>
+            </div>
+
+            <table className="receipt-edit-table" style={{ marginTop: 10 }}>
+              <thead>
+                <tr>
+                  <th style={{ textAlign: "left" }}>Item</th>
+                  <th style={{ textAlign: "right" }}>Rate</th>
+                  <th style={{ textAlign: "center" }}>Qty</th>
+                  <th style={{ textAlign: "right" }}>Amt</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(receiptBill.items || []).map((it, i) => (
+                  <tr key={i}>
+                    <td style={{ textAlign: "left" }}>{formatItemTitle(it)}</td>
+                    <td style={{ textAlign: "right" }}>₹{it.rate}</td>
+                    <td style={{ textAlign: "center" }}>x{it.qty}</td>
+                    <td style={{ textAlign: "right", fontWeight: 700 }}>₹{it.amount}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            <div className="bill-summary-box">
+              <div className="bill-sum-row">
+                <span>Subtotal</span>
+                <span>₹{receiptBill.subtotal ?? receiptBill.total}</span>
+              </div>
+              {Number(receiptBill.discountAmount || 0) > 0 && (
+                <div className="bill-sum-row" style={{ color: "#16a34a" }}>
+                  <span>Discount</span>
+                  <span>- ₹{receiptBill.discountAmount}</span>
+                </div>
+              )}
+              <div className="bill-grand-row">
+                <span>NET PAID</span>
+                <span>₹{receiptBill.total}</span>
+              </div>
+            </div>
+
+            <div style={{ fontSize: 12, color: "#166534", fontWeight: 700, marginTop: 8 }}>
+              ✓ Table #{receiptBill.tableNo} Settled &amp; Freed
+            </div>
+
+            <div className="no-print" style={{ display: "flex", gap: 8, marginTop: 12 }}>
+              <button type="button" className="btn btn-dark" style={{ flex: 1 }} onClick={() => window.print()}>
+                Print Bill
+              </button>
+              <button type="button" className="btn" style={{ flex: 1 }} onClick={() => setReceiptBill(null)}>
+                Done
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -556,28 +884,97 @@ export default function OwnerDashboard() {
 
                     <div className="t-bill">Total Bill: ₹{t.total}</div>
 
-                    {t.orders.length > 0 ? (
-                      t.orders.map((o) => {
-                        const isRej = o.status === "rejected";
-                        return (
-                          <div key={o.orderId} className={`ord-item ${isRej ? "rejected" : ""}`}>
-                            <div><strong>{o.orderId}</strong> ({o.createdAt}) — <b>{o.status.toUpperCase()}</b></div>
-                            <div style={{ marginTop: 3, textDecoration: isRej ? "line-through" : "none" }}>
-                              {o.items.map(formatLine).join(", ")} (₹{o.amount})
-                            </div>
-                            {!isRej && (
-                              <div className="btn-row">
-                                <button className="act b-prep" onClick={() => setOrderStatus(t.tableNo, o.orderId, "preparing")}>Preparing</button>
-                                <button className="act b-serv" onClick={() => setOrderStatus(t.tableNo, o.orderId, "served")}>Served</button>
-                                <button className="act b-rej" onClick={() => setOrderStatus(t.tableNo, o.orderId, "rejected")}>Reject</button>
-                              </div>
-                            )}
+                    {(() => {
+                      const itemRows = consolidateTableItems(t);
+                      const activeOrders = t.orders.filter((o) => o.status !== "rejected");
+                      const latestStatus = activeOrders.length > 0 ? activeOrders[activeOrders.length - 1].status : null;
+
+                      if (itemRows.length === 0) {
+                        return <div style={{ color: "#64748b", fontSize: 13 }}>No active orders</div>;
+                      }
+
+                      return (
+                        <div>
+                          <div className="item-bill-table-wrap">
+                            <table className="item-bill-table">
+                              <thead>
+                                <tr>
+                                  <th>Item</th>
+                                  <th style={{ textAlign: "right" }}>Rate</th>
+                                  <th style={{ textAlign: "center" }}>Qty</th>
+                                  <th style={{ textAlign: "right" }}>Amt</th>
+                                  <th style={{ textAlign: "center" }}>Reject</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {itemRows.map((row, rIdx) => (
+                                  <tr key={`${row.name}-${row.portion}-${row.rate}-${rIdx}`}>
+                                    <td className="ib-name">{formatItemTitle(row)}</td>
+                                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>₹{row.rate}</td>
+                                    <td style={{ textAlign: "center", fontWeight: 800 }}>x{row.qty}</td>
+                                    <td style={{ textAlign: "right", fontWeight: 800, color: "#0f766e", whiteSpace: "nowrap" }}>
+                                      ₹{row.amount}
+                                    </td>
+                                    <td style={{ textAlign: "center", whiteSpace: "nowrap" }}>
+                                      <div style={{ display: "inline-flex", gap: 3 }}>
+                                        {row.qty > 1 && (
+                                          <button
+                                            type="button"
+                                            className="ib-rej-btn"
+                                            title="Reject 1 qty"
+                                            onClick={() => rejectSingleItem(t.tableNo, row, false)}
+                                          >
+                                            -1
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="ib-rej-btn all"
+                                          title="Reject item"
+                                          onClick={() => rejectSingleItem(t.tableNo, row, true)}
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
                           </div>
-                        );
-                      })
-                    ) : (
-                      <div style={{ color: "#64748b", fontSize: 13 }}>No active orders</div>
-                    )}
+
+                          {activeOrders.length > 0 && (
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 11.5, color: "#475569", fontWeight: 700 }}>
+                                Status: <b style={{ color: "#0f172a" }}>{(latestStatus || "pending").toUpperCase()}</b>
+                              </span>
+                              <div style={{ display: "flex", gap: 5 }}>
+                                <button
+                                  type="button"
+                                  className="act b-prep"
+                                  style={{ padding: "5px 8px", fontSize: 11.5 }}
+                                  onClick={() => {
+                                    activeOrders.forEach((o) => setOrderStatus(t.tableNo, o.orderId, "preparing"));
+                                  }}
+                                >
+                                  Preparing
+                                </button>
+                                <button
+                                  type="button"
+                                  className="act b-serv"
+                                  style={{ padding: "5px 8px", fontSize: 11.5 }}
+                                  onClick={() => {
+                                    activeOrders.forEach((o) => setOrderStatus(t.tableNo, o.orderId, "served"));
+                                  }}
+                                >
+                                  Served
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
@@ -593,7 +990,7 @@ export default function OwnerDashboard() {
                       className="b-settle"
                       style={{ flex: 2, marginTop: 0 }}
                       disabled={!canSettle}
-                      onClick={() => settleTable(t.tableNo)}
+                      onClick={() => openBillModal(t)}
                     >
                       Settle Bill &amp; Free
                     </button>
