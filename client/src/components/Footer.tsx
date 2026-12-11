@@ -2,11 +2,12 @@ import React from "react";
 
 interface FooterProps {
   withCartOffset?: boolean;
+  permanentBottom?: boolean;
 }
 
-export default function Footer({ withCartOffset = false }: FooterProps) {
+export default function Footer({ withCartOffset = false, permanentBottom = false }: FooterProps) {
   return (
-    <footer className={`site-footer ${withCartOffset ? "with-cart" : ""}`}>
+    <footer className={`site-footer ${withCartOffset ? "with-cart" : ""} ${permanentBottom ? "permanent-bottom" : ""}`}>
       <div className="footer-inner">
         <span>
           Developed by <strong>Abhigraphics &amp; IT</strong>
