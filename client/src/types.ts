@@ -51,9 +51,23 @@ export interface GeoSettings {
   maxDistanceMeters: number;
 }
 
+export interface FinalBillLine {
+  name: string;
+  portion: string;
+  rate: number;
+  qty: number;
+  amount: number;
+}
+
 export interface SettledBill {
   billId: string;
   tableNo: number;
+  items?: FinalBillLine[];
+  subtotal?: number;
+  discountType?: "flat" | "percent";
+  discountValue?: number;
+  discountAmount?: number;
+  paymentMode?: string;
   total: number;
   ordersCount: number;
   itemsSummary?: string;
